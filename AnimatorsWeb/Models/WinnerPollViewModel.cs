@@ -14,9 +14,10 @@ namespace AnimatorsWeb.Models
         public int AnimJamNumber { get; set; }
         public WinnerPollMode Mode { get; set; } = WinnerPollMode.TwoNominations;
 
-        public string PollTitle { get; set; } = "";
-        public string IdeaTitle { get; set; } = "";
-        public string TechnicalTitle { get; set; } = "";
+        // Могут быть пустыми: при публикации подставляется заголовок по умолчанию.
+        [ValidateNever] public string PollTitle { get; set; } = "";
+        [ValidateNever] public string IdeaTitle { get; set; } = "";
+        [ValidateNever] public string TechnicalTitle { get; set; } = "";
 
         public ulong ChannelId { get; set; }
         public int DurationHours { get; set; } = 24;
@@ -39,21 +40,22 @@ namespace AnimatorsWeb.Models
     public class PollSection
     {
         public NominationType Nomination { get; set; }
-        public string NominationDisplay { get; set; } = "";
+        [ValidateNever] public string NominationDisplay { get; set; } = "";
         public List<PollTeam> Teams { get; set; } = new();
     }
 
     public class PollTeam
     {
-        public string WorkUrl { get; set; } = "";
-        public string MessageUrl { get; set; } = "";
+        // Пустые ссылки допустимы — работы можно заполнять вручную.
+        [ValidateNever] public string WorkUrl { get; set; } = "";
+        [ValidateNever] public string MessageUrl { get; set; } = "";
         public List<PollParticipant> Participants { get; set; } = new();
     }
 
     public class PollParticipant
     {
         public ulong DiscordUserId { get; set; }
-        public string DisplayName { get; set; } = "";
+        [ValidateNever] public string DisplayName { get; set; } = "";
     }
 
     public class GuildMemberOption

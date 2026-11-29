@@ -10,16 +10,30 @@ public class DiscordBotService : BackgroundService
     private readonly DiscordClient _client;
     private readonly IEventDispatcher _dispatcher;
     private readonly IServiceScopeFactory _scopeFactory;
+    private readonly IHostEnvironment _environment;
 
-    public DiscordBotService(DiscordClient client, IEventDispatcher dispatcher, IServiceScopeFactory scopeFactory)
+    public DiscordBotService(
+        DiscordClient client,
+        IEventDispatcher dispatcher,
+        IServiceScopeFactory scopeFactory,
+        IHostEnvironment environment)
     {
         _client = client;
         _dispatcher = dispatcher;
         _scopeFactory = scopeFactory;
+        _environment = environment;
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
+        // Локальная разработка: сайт должен запускаться без валидного токена бота.
+        if (!_environment.IsProduction())
+        {
+            Console.WriteLine($"[DiscordBot] пропуск подключения в среде '{_environment.EnvironmentName}'");
+            await Task.Delay(Timeout.Infinite, stoppingToken);
+            return;
+        }
+
         await _client.ConnectAsync();
 
         // Догоняем реакции, пропущенные во время офлайна

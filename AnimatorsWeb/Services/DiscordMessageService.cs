@@ -377,12 +377,25 @@ public class DiscordMessageService
         if (channel == null)
             throw new InvalidOperationException($"Канал {channelId} не найден.");
 
+        if (string.IsNullOrWhiteSpace(question))
+            throw new InvalidOperationException("Не задан вопрос опроса — проверьте заголовок голосования.");
+        if (options == null || options.Count < 2)
+            throw new InvalidOperationException("Для опроса нужно минимум 2 варианта ответа.");
+
+        // Discord: вопрос до 300 символов, ответ до 100, всего до 10 ответов.
+        var safeQuestion = question.Length <= 300 ? question : question[..300];
+        var safeOptions = options.Take(10)
+            .Select(o => string.IsNullOrWhiteSpace(o)
+                ? "—"
+                : (o.Length <= 100 ? o : o[..100]))
+            .ToList();
+
         var poll = new DiscordPollBuilder()
-            .WithQuestion(question)
+            .WithQuestion(safeQuestion)
             .WithDuration(durationHours)
             .AsMultipleChoice(allowMulti);
 
-        foreach (var opt in options.Take(10))
+        foreach (var opt in safeOptions)
             poll.AddOption(opt);
 
         var builder = new DiscordMessageBuilder().WithPoll(poll);

@@ -678,6 +678,15 @@ namespace AnimatorsWeb.Controllers
             _db.WinnerPolls.RemoveRange(oldPolls);
             await _db.SaveChangesAsync();
 
+            // Заголовки необязательны — если модератор их очистил, подставляем стандартные.
+            // Иначе Discord отклоняет опрос с пустым вопросом.
+            if (string.IsNullOrWhiteSpace(model.PollTitle))
+                model.PollTitle = $"{EmojiHelper.Trophy} Победитель {model.AnimJamNumber}го аниджема";
+            if (string.IsNullOrWhiteSpace(model.IdeaTitle))
+                model.IdeaTitle = $"{EmojiHelper.Star} Лучшая идея {model.AnimJamNumber}го аниджема";
+            if (string.IsNullOrWhiteSpace(model.TechnicalTitle))
+                model.TechnicalTitle = $"{EmojiHelper.Hammer} Лучшее техническое исполнение {model.AnimJamNumber}го аниджема";
+
             // Публикация в Discord — по одной номинации, возможно несколько сообщений
             async Task<WinnerPoll> PublishPollAsync(string title, NominationType nomination)
             {
@@ -3224,6 +3233,9 @@ namespace AnimatorsWeb.Controllers
             await _db.SaveChangesAsync();
 
             // === Публикация ===
+            if (string.IsNullOrWhiteSpace(model.PollTitle))
+                model.PollTitle = $"{EmojiHelper.Trophy} Победитель {model.AnimJamNumber}-го АртДжема";
+
             var poll = new WinnerPoll
             {
                 AnimJamNumber = model.AnimJamNumber,
