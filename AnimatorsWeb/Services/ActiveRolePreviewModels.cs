@@ -19,6 +19,14 @@
         public bool MessageCondition { get; set; }
         public bool VoiceCondition { get; set; }
         public bool EventCondition { get; set; }
+
+        public int MessageDays { get; set; }
+        public int VoiceDays { get; set; }
+        public int EventCount { get; set; }
+        public bool HasPassiveRole { get; set; }
+
+        /// <summary>За что человек получает/уже имеет роль.</summary>
+        public string Reason { get; set; } = "";
     }
 
     public class ActiveRolePreviewResult

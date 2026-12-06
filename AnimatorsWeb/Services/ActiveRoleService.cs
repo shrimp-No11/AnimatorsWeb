@@ -65,21 +65,26 @@ namespace AnimatorsWeb.Services
                 return result;
             }
 
-            var mskNow = DateTime.UtcNow.AddHours(3);
+            var utcNow = DateTime.UtcNow;
+            var mskNow = utcNow.AddHours(3);
 
-            // Готовность к отбиранию: система собрала данные на полное окно оценки
+            // Готовность к отбиранию: система собрала данные на полное окно оценки.
+            // Если включены только ивенты, ждать нечего — данные уже есть в БД.
             int maxWindow = Math.Max(
                 settings.MessageEnabled ? settings.MessageWindowDays : 0,
                 settings.VoiceEnabled ? settings.VoiceWindowDays : 0);
 
-            var readinessCutoff = DateOnly.FromDateTime(mskNow.AddDays(-maxWindow));
-            var hasOldEnoughData = await _db.UserActivities.AnyAsync(a => a.Date < readinessCutoff);
+            var readinessCutoff = DateOnly.FromDateTime(
+                mskNow.AddDays(-(maxWindow > 0 ? maxWindow - 1 : 0)));
+            var hasOldEnoughData = maxWindow == 0
+                || await _db.UserActivities.AnyAsync(a => a.Date <= readinessCutoff);
             result.IsFirstRun = !hasOldEnoughData;
 
             // === Данные из БД ===
-            var messageCutoff = DateOnly.FromDateTime(mskNow.AddDays(-settings.MessageWindowDays));
-            var voiceCutoff = DateOnly.FromDateTime(mskNow.AddDays(-settings.VoiceWindowDays));
-            var eventCutoffUtc = DateTime.SpecifyKind(DateTime.UtcNow.AddDays(-settings.EventWindowDays), DateTimeKind.Utc);
+            // Окно "за N дней" включает сегодня и N-1 предыдущих дней.
+            var messageCutoff = DateOnly.FromDateTime(mskNow.AddDays(-(settings.MessageWindowDays - 1)));
+            var voiceCutoff = DateOnly.FromDateTime(mskNow.AddDays(-(settings.VoiceWindowDays - 1)));
+            var eventCutoffUtc = DateTime.SpecifyKind(utcNow.AddDays(-settings.EventWindowDays), DateTimeKind.Utc);
 
             // Уникальные дни с сообщениями
             Dictionary<ulong, int> messageDays = new();
@@ -111,12 +116,12 @@ namespace AnimatorsWeb.Services
                     .ToDictionaryAsync(x => x.UserId, x => x.Count);
             }
 
-            // Участники ивентов за окно
-            HashSet<ulong> eventParticipants = new();
+            // Участники ивентов за окно: считаем разные ивенты по одному разу
+            Dictionary<ulong, int> eventCounts = new();
             if (settings.EventEnabled)
             {
                 var recentJams = await _db.AnimJams
-                    .Where(j => j.StartDate >= eventCutoffUtc)
+                    .Where(j => j.StartDate >= eventCutoffUtc && j.StartDate <= utcNow)
                     .Select(j => new { j.Number, j.EventType })
                     .ToListAsync();
 
@@ -130,10 +135,12 @@ namespace AnimatorsWeb.Services
                         .Select(p => new { p.DiscordUserId, p.AnimJamNumber, p.EventType })
                         .ToListAsync();
 
-                    eventParticipants = parts
+                    eventCounts = parts
                         .Where(p => recentKeys.Contains((p.AnimJamNumber, p.EventType)))
-                        .Select(p => p.DiscordUserId)
-                        .ToHashSet();
+                        .GroupBy(p => p.DiscordUserId)
+                        .ToDictionary(
+                            g => g.Key,
+                            g => g.Select(p => (p.AnimJamNumber, p.EventType)).Distinct().Count());
                 }
             }
 
@@ -147,17 +154,18 @@ namespace AnimatorsWeb.Services
             foreach (var member in members)
             {
                 var hasRole = member.Roles.Any(r => r.Id == settings.RoleId);
+                var hasPassiveRole = member.Roles.Any(r => r.Id == Roles.PassiveRoleId);
 
                 var messageOk = settings.MessageEnabled
-                    && messageDays.GetValueOrDefault(member.Id) >= settings.MessageDaysRequired;
+                    && messageDays.GetValueOrDefault(member.Id) >= Math.Max(1, settings.MessageDaysRequired);
 
                 var voiceOk = settings.VoiceEnabled
-                    && voiceDays.GetValueOrDefault(member.Id) >= settings.VoiceDaysRequired;
+                    && voiceDays.GetValueOrDefault(member.Id) >= Math.Max(1, settings.VoiceDaysRequired);
 
                 var eventOk = settings.EventEnabled
-                    && eventParticipants.Contains(member.Id);
+                    && eventCounts.GetValueOrDefault(member.Id) >= Math.Max(1, settings.EventRequired);
 
-                var shouldHaveRole = (messageOk || voiceOk || eventOk) && !member.Roles.Any(r => r.Id == Roles.PassiveRoleId);
+                var shouldHaveRole = (messageOk || voiceOk || eventOk) && !hasPassiveRole;
 
                 ActiveRoleAction action;
                 if (shouldHaveRole && !hasRole) action = ActiveRoleAction.Grant;
@@ -175,6 +183,14 @@ namespace AnimatorsWeb.Services
                     default: result.NoChange++; break;
                 }
 
+                var reasons = new List<string>();
+                if (messageOk)
+                    reasons.Add($"сообщения: {messageDays.GetValueOrDefault(member.Id)}/{Math.Max(1, settings.MessageDaysRequired)} за {settings.MessageWindowDays} д.");
+                if (voiceOk)
+                    reasons.Add($"войс: {voiceDays.GetValueOrDefault(member.Id)}/{Math.Max(1, settings.VoiceDaysRequired)} за {settings.VoiceWindowDays} д.");
+                if (eventOk)
+                    reasons.Add($"ивенты: {eventCounts.GetValueOrDefault(member.Id)}/{Math.Max(1, settings.EventRequired)} за {settings.EventWindowDays} д.");
+
                 result.Items.Add(new ActiveRolePreviewItem
                 {
                     DiscordUserId = member.Id,
@@ -184,7 +200,14 @@ namespace AnimatorsWeb.Services
                     ShouldHaveRole = shouldHaveRole,
                     MessageCondition = messageOk,
                     VoiceCondition = voiceOk,
-                    EventCondition = eventOk
+                    EventCondition = eventOk,
+                    MessageDays = messageDays.GetValueOrDefault(member.Id),
+                    VoiceDays = voiceDays.GetValueOrDefault(member.Id),
+                    EventCount = eventCounts.GetValueOrDefault(member.Id),
+                    HasPassiveRole = hasPassiveRole,
+                    Reason = hasPassiveRole
+                        ? "есть роль «Пассив»"
+                        : (reasons.Count > 0 ? string.Join("; ", reasons) : "ни одно условие не выполняется")
                 });
             }
 

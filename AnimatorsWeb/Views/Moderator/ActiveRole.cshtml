@@ -229,7 +229,6 @@
                 <div>Участников: <strong>@Model.Preview.TotalMembers</strong></div>
                 <div>Выдать: <strong class="ar-action-grant">@Model.Preview.WillGrant</strong></div>
                 <div>Снять: <strong class="ar-action-revoke">@Model.Preview.WillRevoke</strong></div>
-                <div>Без изменений: <strong class="ar-action-nochange">@Model.Preview.NoChange</strong></div>
                 @if (Model.Preview.IsFirstRun)
                 {
                     <div style="color: #c97b24; font-weight: 600;">⚠ Нужно больше времени для сбора данных. Роли выдаются, но не отбираются.</div>
@@ -285,6 +284,58 @@
             else
             {
                 <p style="color: gray;">Все в порядке — изменений не требуется.</p>
+            }
+
+            <h3 style="margin-top: 24px;">Сейчас с ролью «Актив» (@Model.Preview.Items.Count(i => i.HasRoleNow))</h3>
+            @if (Model.Preview.Items.Any(i => i.HasRoleNow))
+            {
+                <table>
+                    <thead>
+                        <tr>
+                            <th>Пользователь</th>
+                            <th>За что получил(а)</th>
+                            <th>Что будет</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        @foreach (var item in Model.Preview.Items
+                            .Where(i => i.HasRoleNow)
+                            .OrderBy(i => i.Action == ActiveRoleAction.Revoke ? 0 : 1)
+                            .ThenBy(i => i.DisplayName))
+                        {
+                            <tr>
+                                <td>@item.DisplayName</td>
+                                <td>@item.Reason</td>
+                                <td>
+                                    @if (item.Action == ActiveRoleAction.Revoke)
+                                    {
+                                        <span class="ar-action-revoke">снимем</span>
+                                    }
+                                    else if (item.Action == ActiveRoleAction.NoChange && item.ShouldHaveRole)
+                                    {
+                                        <span class="ar-action-nochange">останется</span>
+                                    }
+                                    else if (Model.Preview.IsFirstRun)
+                                    {
+                                        <span style="color: #c97b24;">пока не снимаем (сбор данных)</span>
+                                    }
+                                    else
+                                    {
+                                        <span class="ar-action-revoke">снимем (условия не выполняются)</span>
+                                    }
+                                </td>
+                            </tr>
+                        }
+                    </tbody>
+                </table>
+                @if (Model.Preview.IsFirstRun)
+                {
+                    <p style="color: #c97b24; font-size: 13px;">Идёт сбор данных — снятие роли отложено до окончания окна.</p>
+                }
+            }
+            else
+            {
+                <p style="color: gray;">Никто из участников гильдии сейчас не имеет роли «Актив».</p>
             }
         }
     </div>
