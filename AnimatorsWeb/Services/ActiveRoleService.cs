@@ -24,6 +24,36 @@ namespace AnimatorsWeb.Services
         }
 
         /// <summary>
+        /// Полный список участников гильдии (без ботов).
+        /// Сначала пробуем REST (обходит кэш), при ошибке откатываемся на кэш.
+        /// </summary>
+        private async Task<List<DiscordMember>> LoadAllMembersAsync(DiscordGuild guild)
+        {
+            var members = new List<DiscordMember>();
+
+            try
+            {
+                await foreach (var member in guild.GetAllMembersAsync())
+                {
+                    if (!member.IsBot)
+                        members.Add(member);
+                }
+
+                if (members.Count > 0)
+                    return members;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex,
+                    "Не удалось получить полный список участников, используем кэш");
+            }
+
+            return guild.Members.Values
+                .Where(m => !m.IsBot)
+                .ToList();
+        }
+
+        /// <summary>
         /// Считает, кому нужно выдать/снять роль. Ничего не применяет.
         /// </summary>
         public async Task<ActiveRolePreviewResult> PreviewAsync()
@@ -50,19 +80,32 @@ namespace AnimatorsWeb.Services
             }
 
             var guild = _client.Guilds.Values.FirstOrDefault();
-            if (guild == null)
-            {
-                result.Error = "Гильдия не найдена.";
-                return result;
-            }
 
             DiscordRole? role = null;
-            try { role = await guild.GetRoleAsync(settings.RoleId); }
-            catch { }
-            if (role == null)
+            if (guild != null)
             {
-                result.Error = $"Роль с ID {settings.RoleId} не найдена на сервере.";
-                return result;
+                if (settings.RoleId == 0)
+                {
+                    result.Error = "Не указан ID роли «Актив».";
+                    return result;
+                }
+
+                try { role = await guild.GetRoleAsync(settings.RoleId); }
+                catch { }
+                if (role == null)
+                {
+                    result.Error = $"Роль с ID {settings.RoleId} не найдена на сервере.";
+                    return result;
+                }
+            }
+            else
+            {
+                // Discord не подключён (например, локальная разработка).
+                // Предпросмотр всё равно можно посчитать по данным БД:
+                // ники заменяем ID, текущее наличие роли неизвестно.
+                result.IsDbOnly = true;
+                _logger.LogWarning(
+                    "Discord недоступен: предпросмотр роли «Актив» только по данным БД");
             }
 
             var utcNow = DateTime.UtcNow;
@@ -144,26 +187,98 @@ namespace AnimatorsWeb.Services
                 }
             }
 
-            // === Обход участников гильдии ===
-            var members = guild.Members.Values
-                .Where(m => !m.IsBot)
-                .ToList();
+            // === Список людей для расчёта ===
+            // С Discord берём полный список участников гильдии (REST обходит кэш).
+            // Без Discord опираемся только на ID, которые есть в БД.
+            var rows = new List<(ulong Id, string Name, bool HasRole, bool HasPassiveRole)>();
 
-            result.TotalMembers = members.Count;
-
-            foreach (var member in members)
+            if (guild != null)
             {
-                var hasRole = member.Roles.Any(r => r.Id == settings.RoleId);
-                var hasPassiveRole = member.Roles.Any(r => r.Id == Roles.PassiveRoleId);
+                // guild.Members — это кэш DSharpPlus, он заполняется только теми, кто
+                // засветился в событиях (войс, сообщения и т.п.). Из-за этого люди,
+                // по которым есть активность в БД, могли вообще не попадать в расчёт.
+                // Поэтому запрашиваем полный список участников через REST.
+                var members = await LoadAllMembersAsync(guild);
 
+                // Страховка: если REST-список почему-то неполный, добавляем всех,
+                // по кому есть активность в БД, чтобы их данные не терялись.
+                var memberIds = members.Select(m => m.Id).ToHashSet();
+                var activityIds = messageDays.Keys
+                    .Concat(voiceDays.Keys)
+                    .Concat(eventCounts.Keys)
+                    .Distinct();
+
+                foreach (var userId in activityIds)
+                {
+                    if (memberIds.Contains(userId)) continue;
+
+                    try
+                    {
+                        var member = await guild.GetMemberAsync(userId);
+                        if (member != null && !member.IsBot)
+                        {
+                            members.Add(member);
+                            memberIds.Add(userId);
+                        }
+                    }
+                    catch
+                    {
+                        // участник мог покинуть гильдию — пропускаем
+                    }
+                }
+
+                foreach (var member in members)
+                {
+                    rows.Add((
+                        member.Id,
+                        member.DisplayName ?? member.Username ?? "",
+                        member.Roles.Any(r => r.Id == settings.RoleId),
+                        member.Roles.Any(r => r.Id == Roles.PassiveRoleId)));
+                }
+            }
+            else
+            {
+                // ID, по которым в БД есть хоть какая-то активность за окна.
+                var ids = messageDays.Keys
+                    .Concat(voiceDays.Keys)
+                    .Concat(eventCounts.Keys)
+                    .Distinct()
+                    .ToList();
+
+                // Ники из заявок на ивенты — чтобы вместо голых ID было что-то читаемое.
+                var participantNames = await _db.Participants
+                    .Select(p => new { p.Id, p.DiscordUserId, p.DisplayName })
+                    .ToListAsync();
+
+                var nameMap = participantNames
+                    .Where(p => !string.IsNullOrWhiteSpace(p.DisplayName))
+                    .GroupBy(p => p.DiscordUserId)
+                    .ToDictionary(
+                        g => g.Key,
+                        g => g.OrderByDescending(p => p.Id).First().DisplayName);
+
+                foreach (var id in ids)
+                {
+                    var name = nameMap.TryGetValue(id, out var found) && !string.IsNullOrWhiteSpace(found)
+                        ? $"{found} ({id})"
+                        : id.ToString();
+
+                    rows.Add((id, name, false, false));
+                }
+            }
+
+            result.TotalMembers = rows.Count;
+
+            foreach (var (userId, displayName, hasRole, hasPassiveRole) in rows)
+            {
                 var messageOk = settings.MessageEnabled
-                    && messageDays.GetValueOrDefault(member.Id) >= Math.Max(1, settings.MessageDaysRequired);
+                    && messageDays.GetValueOrDefault(userId) >= Math.Max(1, settings.MessageDaysRequired);
 
                 var voiceOk = settings.VoiceEnabled
-                    && voiceDays.GetValueOrDefault(member.Id) >= Math.Max(1, settings.VoiceDaysRequired);
+                    && voiceDays.GetValueOrDefault(userId) >= Math.Max(1, settings.VoiceDaysRequired);
 
                 var eventOk = settings.EventEnabled
-                    && eventCounts.GetValueOrDefault(member.Id) >= Math.Max(1, settings.EventRequired);
+                    && eventCounts.GetValueOrDefault(userId) >= Math.Max(1, settings.EventRequired);
 
                 var shouldHaveRole = (messageOk || voiceOk || eventOk) && !hasPassiveRole;
 
@@ -185,25 +300,25 @@ namespace AnimatorsWeb.Services
 
                 var reasons = new List<string>();
                 if (messageOk)
-                    reasons.Add($"сообщения: {messageDays.GetValueOrDefault(member.Id)}/{Math.Max(1, settings.MessageDaysRequired)} за {settings.MessageWindowDays} д.");
+                    reasons.Add($"сообщения: {messageDays.GetValueOrDefault(userId)}/{Math.Max(1, settings.MessageDaysRequired)} за {settings.MessageWindowDays} д.");
                 if (voiceOk)
-                    reasons.Add($"войс: {voiceDays.GetValueOrDefault(member.Id)}/{Math.Max(1, settings.VoiceDaysRequired)} за {settings.VoiceWindowDays} д.");
+                    reasons.Add($"войс: {voiceDays.GetValueOrDefault(userId)}/{Math.Max(1, settings.VoiceDaysRequired)} за {settings.VoiceWindowDays} д.");
                 if (eventOk)
-                    reasons.Add($"ивенты: {eventCounts.GetValueOrDefault(member.Id)}/{Math.Max(1, settings.EventRequired)} за {settings.EventWindowDays} д.");
+                    reasons.Add($"ивенты: {eventCounts.GetValueOrDefault(userId)}/{Math.Max(1, settings.EventRequired)} за {settings.EventWindowDays} д.");
 
                 result.Items.Add(new ActiveRolePreviewItem
                 {
-                    DiscordUserId = member.Id,
-                    DisplayName = member.DisplayName ?? member.Username ?? "",
+                    DiscordUserId = userId,
+                    DisplayName = displayName,
                     Action = action,
                     HasRoleNow = hasRole,
                     ShouldHaveRole = shouldHaveRole,
                     MessageCondition = messageOk,
                     VoiceCondition = voiceOk,
                     EventCondition = eventOk,
-                    MessageDays = messageDays.GetValueOrDefault(member.Id),
-                    VoiceDays = voiceDays.GetValueOrDefault(member.Id),
-                    EventCount = eventCounts.GetValueOrDefault(member.Id),
+                    MessageDays = messageDays.GetValueOrDefault(userId),
+                    VoiceDays = voiceDays.GetValueOrDefault(userId),
+                    EventCount = eventCounts.GetValueOrDefault(userId),
                     HasPassiveRole = hasPassiveRole,
                     Reason = hasPassiveRole
                         ? "есть роль «Пассив»"
@@ -228,7 +343,12 @@ namespace AnimatorsWeb.Services
             if (settings == null) return result;
 
             var guild = _client.Guilds.Values.FirstOrDefault();
-            if (guild == null) return result;
+            if (guild == null || result.IsDbOnly)
+            {
+                result.Success = false;
+                result.Error = "Discord не подключён — изменение ролей недоступно, только предпросмотр.";
+                return result;
+            }
 
             DiscordRole? role = null;
             try { role = await guild.GetRoleAsync(settings.RoleId); }

@@ -104,6 +104,50 @@
         border-radius: 8px;
         margin-bottom: 16px;
     }
+
+    .ar-full-header {
+        display: flex;
+        gap: 16px;
+        align-items: center;
+        justify-content: space-between;
+        flex-wrap: wrap;
+        margin-top: 28px;
+    }
+    .ar-full-header h3 { margin: 0; }
+
+    .ar-full-tools {
+        display: flex;
+        gap: 16px;
+        align-items: center;
+        flex-wrap: wrap;
+    }
+    .ar-full-tools input[type=text] {
+        padding: 6px 10px;
+        border: 1px solid #ccc;
+        border-radius: 6px;
+        min-width: 220px;
+    }
+    .ar-only-important {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        font-size: 13px;
+        cursor: pointer;
+    }
+
+    .ar-legend {
+        font-size: 12px;
+        color: #777;
+        margin: 6px 0 12px;
+    }
+
+    .ar-count { color: #888; font-size: 12px; margin-left: 4px; }
+    .ar-check-off { color: #bbb; }
+    .ar-reason { color: #666; font-size: 12px; }
+
+    .ar-row-grant td { background: #f1fbf4; }
+    .ar-row-revoke td { background: #fdf2f1; }
+    .ar-row-has td { background: #fafafa; }
 </style>
 
 <h1>Роль «Актив»</h1>
@@ -207,7 +251,7 @@
         <button type="submit" class="btn btn-secondary">🔍 Проверить сейчас</button>
     </form>
 
-    @if (Model.Preview != null && Model.Preview.Success && (Model.Preview.WillGrant > 0 || Model.Preview.WillRevoke > 0))
+    @if (Model.Preview != null && Model.Preview.Success && !Model.Preview.IsDbOnly && (Model.Preview.WillGrant > 0 || Model.Preview.WillRevoke > 0))
     {
         <form asp-action="ApplyActiveRole" method="post"
               onsubmit="return confirm('Применить изменения? Будет выдано: @Model.Preview.WillGrant, снято: @Model.Preview.WillRevoke.');">
@@ -225,8 +269,21 @@
         }
         else
         {
+            @if (Model.Preview.IsDbOnly)
+            {
+                <div style="background:#fff8e1;border:1px solid #f0d48a;color:#8a5a00;padding:10px 16px;border-radius:8px;margin-bottom:14px;">
+                    🔌 Discord не подключён. Расчёт сделан только по данным БД:
+                    ники берутся из заявок (где их нет — показывается ID),
+                    текущее наличие роли «Актив» неизвестно, применение недоступно.
+                </div>
+            }
+
             <div class="ar-preview-header">
-                <div>Участников: <strong>@Model.Preview.TotalMembers</strong></div>
+                <div>@(Model.Preview.IsDbOnly ? "Активных в БД" : "Участников"): <strong>@Model.Preview.TotalMembers</strong></div>
+                @if (!Model.Preview.IsDbOnly)
+                {
+                    <div>С ролью: <strong>@Model.Preview.Items.Count(i => i.HasRoleNow)</strong></div>
+                }
                 <div>Выдать: <strong class="ar-action-grant">@Model.Preview.WillGrant</strong></div>
                 <div>Снять: <strong class="ar-action-revoke">@Model.Preview.WillRevoke</strong></div>
                 @if (Model.Preview.IsFirstRun)
@@ -242,7 +299,6 @@
                         <tr>
                             <th>Пользователь</th>
                             <th>Действие</th>
-                            <th>Сейчас роль</th>
                             <th>Сообщения</th>
                             <th>Войс</th>
                             <th>Ивент</th>
@@ -266,7 +322,6 @@
                                         <span class="ar-action-revoke">− снять</span>
                                     }
                                 </td>
-                                <td>@(item.HasRoleNow ? "да" : "нет")</td>
                                 <td class="@(item.MessageCondition ? "ar-check-yes" : "ar-check-no")">
                                     @(item.MessageCondition ? "✓" : "—")
                                 </td>
@@ -286,44 +341,84 @@
                 <p style="color: gray;">Все в порядке — изменений не требуется.</p>
             }
 
-            <h3 style="margin-top: 24px;">Сейчас с ролью «Актив» (@Model.Preview.Items.Count(i => i.HasRoleNow))</h3>
-            @if (Model.Preview.Items.Any(i => i.HasRoleNow))
+            <div class="ar-full-header">
+                <h3>Полная сводка (@Model.Preview.Items.Count)</h3>
+                <div class="ar-full-tools">
+                    <input type="text" id="arFilter" placeholder="Фильтр по имени…" />
+                    <label class="ar-only-important">
+                        <input type="checkbox" id="arOnlyImportant" />
+                        только с ролью и изменениями
+                    </label>
+                </div>
+            </div>
+            <p class="ar-legend">
+                ✓ — условие выполнено, <span class="ar-count">3/2</span> — сколько выполнено / сколько нужно за окно.
+                Строки сверху — те, кого нужно выдать или снять.
+            </p>
+
+            @if (Model.Preview.Items.Count > 0)
             {
-                <table>
+                <table id="arFullTable">
                     <thead>
                         <tr>
                             <th>Пользователь</th>
-                            <th>За что получил(а)</th>
-                            <th>Что будет</th>
+                            <th>Роль</th>
+                            <th>Сообщения</th>
+                            <th>Войс</th>
+                            <th>Ивенты</th>
                         </tr>
                     </thead>
                     <tbody>
                         @foreach (var item in Model.Preview.Items
-                            .Where(i => i.HasRoleNow)
-                            .OrderBy(i => i.Action == ActiveRoleAction.Revoke ? 0 : 1)
+                            .OrderBy(i => i.Action == ActiveRoleAction.Grant ? 0
+                                        : i.Action == ActiveRoleAction.Revoke ? 1
+                                        : i.HasRoleNow ? 2 : 3)
                             .ThenBy(i => i.DisplayName))
                         {
-                            <tr>
+                            var rowClass = item.Action == ActiveRoleAction.Grant ? "ar-row-grant"
+                                         : item.Action == ActiveRoleAction.Revoke ? "ar-row-revoke"
+                                         : item.HasRoleNow ? "ar-row-has" : "";
+                            var important = item.HasRoleNow || item.Action != ActiveRoleAction.NoChange;
+
+                            <tr class="@rowClass" data-important="@(important ? "1" : "0")">
                                 <td>@item.DisplayName</td>
-                                <td>@item.Reason</td>
-                                <td>
-                                    @if (item.Action == ActiveRoleAction.Revoke)
+                                <td class="@(item.HasRoleNow ? "ar-check-yes" : "ar-check-no")">
+                                    @(item.HasRoleNow ? "✓" : "—")
+                                </td>
+                                <td class="@(item.MessageCondition ? "ar-check-yes" : "ar-check-no")">
+                                    @if (s.MessageEnabled)
                                     {
-                                        <span class="ar-action-revoke">снимем</span>
-                                    }
-                                    else if (item.Action == ActiveRoleAction.NoChange && item.ShouldHaveRole)
-                                    {
-                                        <span class="ar-action-nochange">останется</span>
-                                    }
-                                    else if (Model.Preview.IsFirstRun)
-                                    {
-                                        <span style="color: #c97b24;">пока не снимаем (сбор данных)</span>
+                                        <span>@(item.MessageCondition ? "✓" : "—")</span>
+                                        <span class="ar-count">@item.MessageDays/@Math.Max(1, s.MessageDaysRequired)</span>
                                     }
                                     else
                                     {
-                                        <span class="ar-action-revoke">снимем (условия не выполняются)</span>
+                                        <span class="ar-check-off">выкл.</span>
                                     }
                                 </td>
+                                <td class="@(item.VoiceCondition ? "ar-check-yes" : "ar-check-no")">
+                                    @if (s.VoiceEnabled)
+                                    {
+                                        <span>@(item.VoiceCondition ? "✓" : "—")</span>
+                                        <span class="ar-count">@item.VoiceDays/@Math.Max(1, s.VoiceDaysRequired)</span>
+                                    }
+                                    else
+                                    {
+                                        <span class="ar-check-off">выкл.</span>
+                                    }
+                                </td>
+                                <td class="@(item.EventCondition ? "ar-check-yes" : "ar-check-no")">
+                                    @if (s.EventEnabled)
+                                    {
+                                        <span>@(item.EventCondition ? "✓" : "—")</span>
+                                        <span class="ar-count">@item.EventCount/@Math.Max(1, s.EventRequired)</span>
+                                    }
+                                    else
+                                    {
+                                        <span class="ar-check-off">выкл.</span>
+                                    }
+                                </td>
+                                
                             </tr>
                         }
                     </tbody>
@@ -335,10 +430,36 @@
             }
             else
             {
-                <p style="color: gray;">Никто из участников гильдии сейчас не имеет роли «Актив».</p>
+                <p style="color: gray;">В гильдии не найдено участников.</p>
             }
         }
     </div>
 }
+
+<script>
+    (function () {
+        const input = document.getElementById('arFilter');
+        const onlyImportant = document.getElementById('arOnlyImportant');
+        const table = document.getElementById('arFullTable');
+        if (!input || !onlyImportant || !table) return;
+
+        const rows = Array.from(table.querySelectorAll('tbody tr'));
+
+        function apply() {
+            const query = input.value.trim().toLowerCase();
+            const importantOnly = onlyImportant.checked;
+
+            for (const row of rows) {
+                const name = (row.cells[0]?.textContent || '').toLowerCase();
+                const matchesName = !query || name.includes(query);
+                const matchesImportant = !importantOnly || row.dataset.important === '1';
+                row.style.display = matchesName && matchesImportant ? '' : 'none';
+            }
+        }
+
+        input.addEventListener('input', apply);
+        onlyImportant.addEventListener('change', apply);
+    })();
+</script>
 
 <p style="margin-top: 24px;"><a asp-action="Index">← Назад в модераторскую</a></p>

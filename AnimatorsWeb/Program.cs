@@ -7,6 +7,7 @@ using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authentication.Cookies;
 using Microsoft.AspNetCore.HttpOverrides;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using System.Security.Claims;
 
@@ -14,6 +15,50 @@ using System.Security.Claims;
 
 var builder = WebApplication.CreateBuilder(args);
 
+// Локальная разработка: подхватываем .env (например, скопированный с сервера),
+// чтобы не хранить секреты в appsettings.json. В git .env не попадает.
+if (builder.Environment.IsDevelopment())
+{
+    var envValues = DotEnvLoader.Load(
+        builder.Environment.ContentRootPath,
+        Directory.GetCurrentDirectory(),
+        AppContext.BaseDirectory);
+
+    var discordValues = new Dictionary<string, string?>();
+
+    foreach (var (key, value) in envValues)
+    {
+        if (string.IsNullOrWhiteSpace(value)) continue;
+
+        var mapped = key.ToUpperInvariant() switch
+        {
+            "DISCORD_CLIENT_ID" => "Discord:ClientId",
+            "DISCORD_CLIENT_SECRET" => "Discord:ClientSecret",
+            "DISCORD_BOT_TOKEN" => "Discord:BotToken",
+            "DISCORD_INVITE_URL" => "Discord:InviteUrl",
+            _ when key.StartsWith("Discord__", StringComparison.OrdinalIgnoreCase)
+                => key.Replace("__", ":"),
+            _ => null
+        };
+
+        if (mapped == null) continue;
+
+        // .env заполняет только заглушки; user secrets и переменные окружения
+        // имеют приоритет, если уже заданы реальные значения.
+        var current = builder.Configuration[mapped];
+        if (string.IsNullOrWhiteSpace(current) ||
+            current.StartsWith("YOUR_", StringComparison.OrdinalIgnoreCase))
+        {
+            discordValues[mapped] = value;
+        }
+    }
+
+    if (discordValues.Count > 0)
+    {
+        builder.Configuration.AddInMemoryCollection(discordValues);
+        Console.WriteLine($"[env] загружены Discord-настройки из .env ({discordValues.Count})");
+    }
+}
 
 builder.Services.Configure<ForwardedHeadersOptions>(options =>
 {
@@ -181,7 +226,6 @@ using (var scope = app.Services.CreateScope())
 if (!app.Environment.IsDevelopment())
 {
     app.UseExceptionHandler("/Home/Error");
-    // The default HSTS value is 30 days. You may want to change this for production scenarios, see https://aka.ms/aspnetcore-hsts.
     app.UseHsts();
 }
 

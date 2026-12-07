@@ -33,6 +33,13 @@
     {
         public bool Success { get; set; }
         public string? Error { get; set; }
+
+        /// <summary>
+        /// true — Discord недоступен, расчёт сделан только по данным БД.
+        /// Ники заменены ID, текущее наличие роли неизвестно, применение запрещено.
+        /// </summary>
+        public bool IsDbOnly { get; set; }
+
         public bool IsFirstRun { get; set; }
         public int TotalMembers { get; set; }
         public int WillGrant { get; set; }
