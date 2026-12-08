@@ -3,6 +3,7 @@ using AnimatorsWeb.Helpers;
 using AnimatorsWeb.Models;
 using DSharpPlus;
 using DSharpPlus.Entities;
+using DSharpPlus.Exceptions;
 using Microsoft.EntityFrameworkCore;
 
 namespace AnimatorsWeb.Services
@@ -54,6 +55,45 @@ namespace AnimatorsWeb.Services
         }
 
         /// <summary>
+        /// Проверяет, сможет ли бот управлять указанной ролью.
+        /// null — всё в порядке, иначе текст проблемы.
+        /// </summary>
+        private async Task<string?> GetRoleManagementProblemAsync(DiscordGuild guild, DiscordRole role)
+        {
+            DiscordMember? bot = null;
+            if (_client.CurrentUser != null)
+            {
+                try { bot = await guild.GetMemberAsync(_client.CurrentUser.Id, updateCache: true); }
+                catch { }
+            }
+
+            bot ??= guild.CurrentMember;
+
+            if (bot == null)
+                return "Не удалось получить участника бота на сервере.";
+
+            var botHighestPosition = bot.Roles
+                .Select(r => r.Position)
+                .DefaultIfEmpty(0)
+                .Max();
+
+            if (role.Id == guild.Id)
+                return "Нельзя выдавать роль @everyone.";
+
+            if (!bot.Permissions.HasPermission(DiscordPermission.ManageRoles))
+                return "У бота нет права «Управлять ролями» (Manage Roles).";
+
+            if (role.IsManaged)
+                return $"Роль «{role.Name}» управляется интеграцией — её нельзя выдавать вручную.";
+
+            if (botHighestPosition > 0 && role.Position >= botHighestPosition)
+                return $"Роль «{role.Name}» выше или на одном уровне с высшей ролью бота. " +
+                       "Поднимите роль бота в настройках сервера (Настройки сервера → Роли).";
+
+            return null;
+        }
+
+        /// <summary>
         /// Считает, кому нужно выдать/снять роль. Ничего не применяет.
         /// </summary>
         public async Task<ActiveRolePreviewResult> PreviewAsync()
@@ -73,6 +113,14 @@ namespace AnimatorsWeb.Services
                 return result;
             }
 
+            if (!settings.MessageEnabled && !settings.VoiceEnabled && !settings.EventEnabled)
+            {
+                result.Error =
+                    "Не включено ни одно условие активности. " +
+                    "Если применить такую настройку, роль пришлось бы снять у всех — проверка отменена.";
+                return result;
+            }
+
             if (settings.RoleId == 0)
             {
                 result.Error = "Не указан ID роли «Актив».";
@@ -84,12 +132,6 @@ namespace AnimatorsWeb.Services
             DiscordRole? role = null;
             if (guild != null)
             {
-                if (settings.RoleId == 0)
-                {
-                    result.Error = "Не указан ID роли «Актив».";
-                    return result;
-                }
-
                 try { role = await guild.GetRoleAsync(settings.RoleId); }
                 catch { }
                 if (role == null)
@@ -97,6 +139,9 @@ namespace AnimatorsWeb.Services
                     result.Error = $"Роль с ID {settings.RoleId} не найдена на сервере.";
                     return result;
                 }
+
+                // Не блокируем предпросмотр, но заранее показываем, что применить не выйдет.
+                result.Warning = await GetRoleManagementProblemAsync(guild, role);
             }
             else
             {
@@ -243,6 +288,7 @@ namespace AnimatorsWeb.Services
                     .Concat(voiceDays.Keys)
                     .Concat(eventCounts.Keys)
                     .Distinct()
+                    .Where(id => id != 0)
                     .ToList();
 
                 // Ники из заявок на ивенты — чтобы вместо голых ID было что-то читаемое.
@@ -336,6 +382,32 @@ namespace AnimatorsWeb.Services
         /// </summary>
         public async Task<ActiveRolePreviewResult> ApplyAsync()
         {
+            // Ежедневная фоновая проверка и кнопка модератора могут совпасть.
+            // Два параллельных прохода мешают друг другу (один выдаёт, другой снимает),
+            // поэтому выполняем применение строго по одному.
+            if (Interlocked.CompareExchange(ref _applyInProgress, 1, 0) != 0)
+            {
+                return new ActiveRolePreviewResult
+                {
+                    Success = false,
+                    Error = "Проверка роли «Актив» уже выполняется. Дождитесь её завершения."
+                };
+            }
+
+            try
+            {
+                return await ApplyCoreAsync();
+            }
+            finally
+            {
+                Interlocked.Exchange(ref _applyInProgress, 0);
+            }
+        }
+
+        private static int _applyInProgress;
+
+        private async Task<ActiveRolePreviewResult> ApplyCoreAsync()
+        {
             var result = await PreviewAsync();
             if (!result.Success) return result;
 
@@ -360,49 +432,120 @@ namespace AnimatorsWeb.Services
                 return result;
             }
 
-            int granted = 0, revoked = 0, errors = 0;
+            // Проверяем возможности бота заранее, чтобы не получить одинаковую
+            // ошибку 403 на каждого участника.
+            var problem = await GetRoleManagementProblemAsync(guild, role);
+            if (problem != null)
+            {
+                result.Success = false;
+                result.Error = problem;
+                return result;
+            }
+
+            int consecutivePermissionErrors = 0;
 
             foreach (var item in result.Items)
             {
                 if (item.Action == ActiveRoleAction.NoChange) continue;
 
+                if (item.DiscordUserId == 0)
+                {
+                    result.Skipped++;
+                    result.Problems.Add($"{item.DisplayName}: некорректный Discord ID (0)");
+                    continue;
+                }
+
                 try
                 {
-                    var member = await guild.GetMemberAsync(item.DiscordUserId);
-                    if (member == null) continue;
+                    var member = await guild.GetMemberAsync(item.DiscordUserId, updateCache: true);
+                    if (member == null)
+                    {
+                        result.Skipped++;
+                        result.Problems.Add($"{item.DisplayName}: участник не найден на сервере");
+                        continue;
+                    }
+
+                    bool changed = false;
 
                     if (item.Action == ActiveRoleAction.Grant)
                     {
                         if (!member.Roles.Any(r => r.Id == role.Id))
                         {
-                            await member.GrantRoleAsync(role);
-                            granted++;
+                            await member.GrantRoleAsync(role, "Роль «Актив»: автоматическая выдача");
+                            result.AppliedGranted++;
+                            changed = true;
                         }
                     }
                     else if (item.Action == ActiveRoleAction.Revoke)
                     {
                         if (member.Roles.Any(r => r.Id == role.Id))
                         {
-                            await member.RevokeRoleAsync(role);
-                            revoked++;
+                            await member.RevokeRoleAsync(role, "Роль «Актив»: условия больше не выполняются");
+                            result.AppliedRevoked++;
+                            changed = true;
                         }
+                    }
+
+                    consecutivePermissionErrors = 0;
+
+                    // Пауза только после реального изменения роли.
+                    if (changed)
+                        await Task.Delay(250);
+                }
+                catch (NotFoundException)
+                {
+                    // Участник вышел из гильдии между предпросмотром и применением.
+                    result.Skipped++;
+                    result.Problems.Add($"{item.DisplayName}: участник вышел из гильдии");
+                }
+                catch (UnauthorizedException ex)
+                {
+                    // 403 почти всегда означает иерархию ролей, а не поломку.
+                    // Не считаем это ошибкой на каждого участника — пропускаем
+                    // и показываем причину в общем списке.
+                    result.Skipped++;
+                    result.Problems.Add($"{item.DisplayName}: нет прав изменить роль (403)");
+                    consecutivePermissionErrors++;
+
+                    if (consecutivePermissionErrors == 1)
+                    {
+                        _logger.LogWarning(ex,
+                            "Active role apply: Discord denied role change for {UserId}",
+                            item.DiscordUserId);
+                    }
+
+                    // Если отказы идут подряд — вероятно, бот потерял право
+                    // «Управлять ролями» или роль подняли. Дальше пробовать нет смысла.
+                    if (consecutivePermissionErrors >= 5)
+                    {
+                        result.ApplyError =
+                            "Discord подряд отклонил 5 изменений ролей (403). " +
+                            "Проверьте право бота «Управлять ролями» и позицию роли «Актив».";
+                        result.Problems.Add("Обработка остановлена после 5 отказов подряд.");
+                        _logger.LogWarning(
+                            "Active role apply stopped after {Count} consecutive permission errors",
+                            consecutivePermissionErrors);
+                        break;
                     }
                 }
                 catch (Exception ex)
                 {
-                    errors++;
-                    _logger.LogWarning(ex, "Active role apply failed for {UserId}", item.DiscordUserId);
-                }
+                    result.ApplyErrors++;
+                    result.ApplyError ??= ex.Message;
+                    result.Problems.Add($"{item.DisplayName}: {ex.Message}");
 
-                await Task.Delay(500);
+                    if (result.ApplyErrors <= 3)
+                        _logger.LogWarning(ex, "Active role apply failed for {UserId}", item.DiscordUserId);
+                }
             }
 
             settings.LastCheckUtc = DateTime.UtcNow;
             await _db.SaveChangesAsync();
 
             _logger.LogInformation(
-                "Active role apply complete: granted {Granted}, revoked {Revoked}, errors {Errors}",
-                granted, revoked, errors);
+                "Active role apply complete: granted {Granted}, revoked {Revoked}, skipped {Skipped}, errors {Errors}, problems {Problems}",
+                result.AppliedGranted, result.AppliedRevoked, result.Skipped, result.ApplyErrors,
+                result.Problems.Count);
 
             return result;
         }

@@ -553,7 +553,7 @@ public class DiscordMessageService
     }
 
     private static readonly string[] AttachmentExtensions =
-    { ".mp4", ".gif", ".webm", ".mov", ".png", ".jpg", ".jpeg" };
+    { ".mp4", ".gif", ".webm", ".mov", ".png", ".jpg", ".jpeg", ".webp", ".avif" };
 
     public static bool IsAttachmentUrl(string url)
     {
@@ -569,12 +569,23 @@ public class DiscordMessageService
             var uri = new Uri(url);
             var name = Path.GetFileName(uri.AbsolutePath);
             if (string.IsNullOrEmpty(name)) return "work.mp4";
-            return name;
+            return Uri.UnescapeDataString(name);
         }
         catch
         {
             return "work.mp4";
         }
+    }
+
+    // Путь без query-строки: подписанные CDN-ссылки Discord меняются (?ex=…&hm=…),
+    // а путь к файлу остаётся тем же. Удобно для сравнения «одна ли это работа».
+    public static string GetUrlPath(string url)
+    {
+        if (string.IsNullOrWhiteSpace(url)) return "";
+        var trimmed = url.Trim();
+        var q = trimmed.IndexOf('?');
+        if (q >= 0) trimmed = trimmed.Substring(0, q);
+        return trimmed.TrimEnd('/');
     }
 
     // Скачивает файл в память. Возвращает null, если файл слишком большой или произошла ошибка.
@@ -586,8 +597,8 @@ public class DiscordMessageService
             using var response = await http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead);
             response.EnsureSuccessStatusCode();
 
-            // Discord-лимит для ботов — 10 МБ (без бустов), подстрахуемся
-            if (response.Content.Headers.ContentLength > 10_000_000)
+            // Лимит зависит от уровня бустов сервера, а не от старого «10 МБ для ботов».
+            if (response.Content.Headers.ContentLength > GetMaxFileSizeBytes())
                 return null;
 
             var memory = new MemoryStream();
@@ -761,7 +772,8 @@ public class DiscordMessageService
 
         return reactors;
     }
-    public async Task<string?> GetFreshAttachmentUrlAsync(ulong channelId, ulong messageId)
+    public async Task<string?> GetFreshAttachmentUrlAsync(
+        ulong channelId, ulong messageId, string? preferredUrl = null)
     {
         var channel = await _client.GetChannelAsync(channelId);
         if (channel == null) return null;
@@ -769,11 +781,30 @@ public class DiscordMessageService
         var message = await channel.GetMessageAsync(messageId);
         if (message == null) return null;
 
-        // 1. Обычное вложение
-        var attachment = message.Attachments?.FirstOrDefault();
-        if (attachment?.Url != null)
+        // 1. Обычное вложение. Если известно, какая именно работа нужна,
+        // выбираем вложение с тем же именем/путём (в сообщении их может быть несколько).
+        var attachments = message.Attachments?
+            .Where(a => a.Url != null)
+            .ToList() ?? new List<DiscordAttachment>();
+
+        if (attachments.Count > 0)
         {
-            var s = attachment.Url.ToString();
+            DiscordAttachment? chosen = null;
+
+            if (!string.IsNullOrWhiteSpace(preferredUrl))
+            {
+                var preferredName = GetFileNameFromUrl(preferredUrl);
+                var preferredPath = GetUrlPath(preferredUrl);
+
+                chosen = attachments.FirstOrDefault(a =>
+                             string.Equals(a.FileName, preferredName, StringComparison.OrdinalIgnoreCase))
+                         ?? attachments.FirstOrDefault(a =>
+                             string.Equals(GetUrlPath(a.Url.ToString()), preferredPath, StringComparison.OrdinalIgnoreCase));
+            }
+
+            chosen ??= attachments[0];
+
+            var s = chosen.Url.ToString();
             if (!string.IsNullOrEmpty(s)) return s;
         }
 

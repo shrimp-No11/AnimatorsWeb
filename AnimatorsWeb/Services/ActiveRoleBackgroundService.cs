@@ -65,8 +65,8 @@ namespace AnimatorsWeb.Services
                 if (result.Success)
                 {
                     _logger.LogInformation(
-                        "Active role daily check: granted {Granted}, revoked {Revoked}, nochange {NoChange}",
-                        result.WillGrant, result.WillRevoke, result.NoChange);
+                        "Active role daily check: granted {Granted}, revoked {Revoked}, skipped {Skipped}, errors {Errors}",
+                        result.AppliedGranted, result.AppliedRevoked, result.Skipped, result.ApplyErrors);
                 }
                 else
                 {

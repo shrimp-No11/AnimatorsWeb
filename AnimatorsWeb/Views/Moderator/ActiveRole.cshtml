@@ -162,6 +162,13 @@
 {
     <div class="ar-error">@TempData["Error"]</div>
 }
+@if (TempData["ApplyProblems"] != null)
+{
+    <div style="background:#fff8e1;border:1px solid #f0d48a;color:#8a5a00;padding:10px 16px;border-radius:8px;margin-bottom:16px;">
+        <div style="font-weight:600;margin-bottom:6px;">Кого не удалось изменить:</div>
+        <div style="white-space:pre-line;font-size:13px;">@TempData["ApplyProblems"]</div>
+    </div>
+}
 
 <form asp-action="SaveActiveRoleSettings" method="post">
     <input type="hidden" asp-for="Settings.Id" />
@@ -251,7 +258,9 @@
         <button type="submit" class="btn btn-secondary">🔍 Проверить сейчас</button>
     </form>
 
-    @if (Model.Preview != null && Model.Preview.Success && !Model.Preview.IsDbOnly && (Model.Preview.WillGrant > 0 || Model.Preview.WillRevoke > 0))
+    @if (Model.Preview != null && Model.Preview.Success && !Model.Preview.IsDbOnly
+         && string.IsNullOrEmpty(Model.Preview.Warning)
+         && (Model.Preview.WillGrant > 0 || Model.Preview.WillRevoke > 0))
     {
         <form asp-action="ApplyActiveRole" method="post"
               onsubmit="return confirm('Применить изменения? Будет выдано: @Model.Preview.WillGrant, снято: @Model.Preview.WillRevoke.');">
@@ -275,6 +284,12 @@
                     🔌 Discord не подключён. Расчёт сделан только по данным БД:
                     ники берутся из заявок (где их нет — показывается ID),
                     текущее наличие роли «Актив» неизвестно, применение недоступно.
+                </div>
+            }
+            else if (!string.IsNullOrEmpty(Model.Preview.Warning))
+            {
+                <div style="background:#fdf2f1;border:1px solid #f0b3ad;color:#a1281e;padding:10px 16px;border-radius:8px;margin-bottom:14px;">
+                    ⚠ @Model.Preview.Warning Пока это не исправлено, «Применить» не сработает.
                 </div>
             }
 
@@ -302,6 +317,7 @@
                             <th>Сообщения</th>
                             <th>Войс</th>
                             <th>Ивент</th>
+                            <th>За что</th>
                         </tr>
                     </thead>
                     <tbody>
@@ -330,6 +346,9 @@
                                 </td>
                                 <td class="@(item.EventCondition ? "ar-check-yes" : "ar-check-no")">
                                     @(item.EventCondition ? "✓" : "—")
+                                </td>
+                                <td class="ar-reason">
+                                    @item.Reason
                                 </td>
                             </tr>
                         }
@@ -366,6 +385,7 @@
                             <th>Сообщения</th>
                             <th>Войс</th>
                             <th>Ивенты</th>
+                            <th>За что</th>
                         </tr>
                     </thead>
                     <tbody>
@@ -418,7 +438,9 @@
                                         <span class="ar-check-off">выкл.</span>
                                     }
                                 </td>
-                                
+                                <td class="ar-reason">
+                                    @item.Reason
+                                </td>
                             </tr>
                         }
                     </tbody>
@@ -436,30 +458,6 @@
     </div>
 }
 
-<script>
-    (function () {
-        const input = document.getElementById('arFilter');
-        const onlyImportant = document.getElementById('arOnlyImportant');
-        const table = document.getElementById('arFullTable');
-        if (!input || !onlyImportant || !table) return;
-
-        const rows = Array.from(table.querySelectorAll('tbody tr'));
-
-        function apply() {
-            const query = input.value.trim().toLowerCase();
-            const importantOnly = onlyImportant.checked;
-
-            for (const row of rows) {
-                const name = (row.cells[0]?.textContent || '').toLowerCase();
-                const matchesName = !query || name.includes(query);
-                const matchesImportant = !importantOnly || row.dataset.important === '1';
-                row.style.display = matchesName && matchesImportant ? '' : 'none';
-            }
-        }
-
-        input.addEventListener('input', apply);
-        onlyImportant.addEventListener('change', apply);
-    })();
-</script>
+<script src="~/js/active-role.js"></script>
 
 <p style="margin-top: 24px;"><a asp-action="Index">← Назад в модераторскую</a></p>

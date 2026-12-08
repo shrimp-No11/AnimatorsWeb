@@ -931,6 +931,7 @@ namespace AnimatorsWeb.Controllers
                         new WinnerTeam
                         {
                             WorkUrl = single.WorkUrl,
+                            MessageUrl = single.MessageUrl,
                             Participants = new List<string> { single.DisplayName }
                         }
                     };
@@ -985,6 +986,7 @@ namespace AnimatorsWeb.Controllers
 
             // Собираем "счёт реакторов" для каждого участника
             var scores = new Dictionary<ulong, int>();
+            var bestWork = new Dictionary<ulong, ParticipantInfo>();
 
             foreach (var p in participants)
             {
@@ -995,10 +997,12 @@ namespace AnimatorsWeb.Controllers
                 reactors.Remove(p.UserId);
 
                 // Если у человека несколько работ — берём максимум по ним
-                if (scores.TryGetValue(p.UserId, out var existing))
-                    scores[p.UserId] = Math.Max(existing, reactors.Count);
-                else
+                // (и запоминаем именно ту работу, что набрала больше реакций).
+                if (!scores.TryGetValue(p.UserId, out var existing) || reactors.Count > existing)
+                {
                     scores[p.UserId] = reactors.Count;
+                    bestWork[p.UserId] = p;
+                }
             }
 
             if (scores.Count == 0) return null;
@@ -1017,8 +1021,7 @@ namespace AnimatorsWeb.Controllers
 
             foreach (var userId in winnerIds)
             {
-                var info = participants.FirstOrDefault(p => p.UserId == userId);
-                if (info == null) continue;
+                if (!bestWork.TryGetValue(userId, out var info)) continue;
 
                 var parts = info.DisplayName
                     .Split(new[] { ",", " и " }, StringSplitOptions.RemoveEmptyEntries)
@@ -1029,6 +1032,7 @@ namespace AnimatorsWeb.Controllers
                 section.Teams.Add(new WinnerTeam
                 {
                     WorkUrl = info.WorkUrl,
+                    MessageUrl = info.MessageUrl,
                     Participants = parts.Count > 0 ? parts : new List<string> { info.DisplayName }
                 });
             }
@@ -1176,14 +1180,37 @@ namespace AnimatorsWeb.Controllers
 
             if (match != null)
             {
+                var names = match.Participants
+                    .Select(p => p.DisplayName)
+                    .Where(n => !string.IsNullOrWhiteSpace(n))
+                    .ToList();
+
+                // В OptionsJson хранится ссылка на момент создания опроса, а подписанные
+                // CDN-ссылки Discord истекают. Берём актуальную работу из участников,
+                // чтобы WorkUrl в Winners и Participants совпадали.
+                ParticipantInfo? live = null;
+
+                if (!string.IsNullOrWhiteSpace(match.MessageUrl))
+                    live = participants.FirstOrDefault(p =>
+                        p.MessageUrl == match.MessageUrl && !string.IsNullOrWhiteSpace(p.WorkUrl));
+
+                if (live == null && !string.IsNullOrWhiteSpace(match.WorkUrl))
+                {
+                    var key = DiscordMessageService.GetUrlPath(match.WorkUrl);
+                    live = participants.FirstOrDefault(p =>
+                        !string.IsNullOrWhiteSpace(p.WorkUrl) &&
+                        DiscordMessageService.GetUrlPath(p.WorkUrl) == key);
+                }
+
                 return new WinnerTeam
                 {
-                    WorkUrl = match.WorkUrl,
-                    MessageUrl = match.MessageUrl,
-                    Participants = match.Participants
-                        .Select(p => p.DisplayName)
-                        .Where(n => !string.IsNullOrWhiteSpace(n))
-                        .ToList()
+                    WorkUrl = live != null && !string.IsNullOrWhiteSpace(live.WorkUrl)
+                        ? live.WorkUrl
+                        : match.WorkUrl,
+                    MessageUrl = live != null && !string.IsNullOrWhiteSpace(live.MessageUrl)
+                        ? live.MessageUrl
+                        : match.MessageUrl,
+                    Participants = names
                 };
             }
 
@@ -1277,6 +1304,10 @@ namespace AnimatorsWeb.Controllers
             {
                 foreach (var team in section.Teams)
                 {
+                    // Ссылка на работу из формы/OptionsJson может быть старой подписанной
+                    // CDN-ссылкой. Подставляем актуальную из участников (та же работа).
+                    var teamWorkUrl = ResolveLiveWorkUrl(team.WorkUrl, participants);
+
                     // Находим работу этой команды у кого-то из участников — источник URL и MessageId
                     Participant? sourceParticipant = null;
 
@@ -1285,8 +1316,15 @@ namespace AnimatorsWeb.Controllers
                         var userId = ResolveUserId(name, participants);
                         if (userId == null || userId == 0) continue;
 
-                        // Если этот человек уже в списке — берём его запись как источник данных
-                        var existing = participants.FirstOrDefault(p => p.UserId == userId.Value);
+                        // Если этот человек уже в списке — берём его запись как источник данных.
+                        // Сначала ищем именно ту работу, что указана у команды.
+                        var sourceKey = DiscordMessageService.GetUrlPath(teamWorkUrl);
+                        var existing = participants.FirstOrDefault(p =>
+                                p.UserId == userId.Value &&
+                                !string.IsNullOrWhiteSpace(sourceKey) &&
+                                DiscordMessageService.GetUrlPath(p.WorkUrl) == sourceKey)
+                            ?? participants.FirstOrDefault(p => p.UserId == userId.Value);
+
                         if (existing != null)
                         {
                             sourceParticipant = new Participant
@@ -1294,7 +1332,7 @@ namespace AnimatorsWeb.Controllers
                                 AnimJamNumber = model.AnimJamNumber,
                                 DiscordUserId = existing.UserId,
                                 DisplayName = existing.DisplayName,
-                                WorkUrl = team.WorkUrl,
+                                WorkUrl = teamWorkUrl,
                                 MessageUrl = existing.MessageUrl,
                             };
                             break;
@@ -1319,7 +1357,7 @@ namespace AnimatorsWeb.Controllers
                             AnimJamNumber = model.AnimJamNumber,
                             DiscordUserId = userId.Value,
                             DisplayName = displayName,
-                            WorkUrl = team.WorkUrl,
+                            WorkUrl = teamWorkUrl,
                             MessageUrl = sourceParticipant?.MessageUrl ?? "",
                             EventType = EventType.AniJam
                         });
@@ -1345,7 +1383,7 @@ namespace AnimatorsWeb.Controllers
                             AnimJamNumber = model.AnimJamNumber,
                             DiscordUserId = userId.Value,
                             Nomination = section.Nomination,
-                            WorkUrl = team.WorkUrl,
+                            WorkUrl = ResolveCanonicalWorkUrl(team.WorkUrl, userId.Value, newParticipants),
                             EventType = EventType.AniJam
                         });
                     }
@@ -1373,7 +1411,8 @@ namespace AnimatorsWeb.Controllers
                 oldWinners.Count == newWinners.Count &&
                 oldWinners.All(ow => newWinners.Any(nw =>
                     nw.DiscordUserId == ow.DiscordUserId &&
-                    nw.Nomination == ow.Nomination));
+                    nw.Nomination == ow.Nomination &&
+                    nw.WorkUrl == ow.WorkUrl));
 
             // === Сохраняем, если что-то изменилось ===
             if (!participantsSame || !winnersSame)
@@ -1399,7 +1438,7 @@ namespace AnimatorsWeb.Controllers
                 winnerUserIds);
 
             // === Публикуем сообщения ===
-            var messages = BuildWinnerMessages(model, participants);
+            var messages = await BuildWinnerMessagesAsync(model, participants);
 
             ulong? firstMessageId = null;
 
@@ -1417,8 +1456,14 @@ namespace AnimatorsWeb.Controllers
                         fileName = DiscordMessageService.GetFileNameFromUrl(msg.FileUrl);
                     else
                     {
-                        // Не удалось скачать — оставим ссылку в тексте как fallback
-                        msg.Content = msg.Content + "\n" + msg.FileUrl;
+                        // Не удалось скачать — оставим постоянную ссылку на сообщение
+                        // (подписанная CDN-ссылка быстро истекает), либо на файл.
+                        var fallback = !string.IsNullOrWhiteSpace(msg.SourceMessageUrl)
+                            ? msg.SourceMessageUrl
+                            : msg.FileUrl;
+
+                        if (!string.IsNullOrWhiteSpace(fallback))
+                            msg.Content = msg.Content + "\n" + fallback;
                     }
                 }
 
@@ -1491,7 +1536,7 @@ namespace AnimatorsWeb.Controllers
             return Json(new { success = true, storedName, fileName = file.FileName });
         }
 
-        private List<WinnerMessage> BuildWinnerMessages(
+        private async Task<List<WinnerMessage>> BuildWinnerMessagesAsync(
     WinnersPageViewModel model, List<ParticipantInfo> participants)
         {
             var messages = new List<WinnerMessage>();
@@ -1547,7 +1592,7 @@ namespace AnimatorsWeb.Controllers
             {
                 if (!team.Participants.Any(p => !string.IsNullOrWhiteSpace(p))) continue;
 
-                messages.Add(BuildTeamMessage(
+                messages.Add(await BuildTeamMessageAsync(
                     NominationHelper.GetCombinedDisplay(model.AnimJamNumber),
                     team, participants));
             }
@@ -1559,7 +1604,7 @@ namespace AnimatorsWeb.Controllers
                 {
                     if (!team.Participants.Any(p => !string.IsNullOrWhiteSpace(p))) continue;
 
-                    messages.Add(BuildTeamMessage(
+                    messages.Add(await BuildTeamMessageAsync(
                         section.NominationDisplay,
                         team, participants));
                 }
@@ -1568,7 +1613,7 @@ namespace AnimatorsWeb.Controllers
             return messages;
         }
 
-        private WinnerMessage BuildTeamMessage(
+        private async Task<WinnerMessage> BuildTeamMessageAsync(
     string nominationDisplay, WinnerTeam team, List<ParticipantInfo> participants)
         {
             var mentions = new List<ulong>();
@@ -1596,23 +1641,50 @@ namespace AnimatorsWeb.Controllers
             var sb = new System.Text.StringBuilder();
             sb.AppendLine($"{nominationDisplay} - {FormatParticipantsList(mentionStrings)}");
 
+            var workUrl = team.WorkUrl ?? "";
+
+            // Подписанные CDN-ссылки Discord истекают. Перед отправкой берём свежую
+            // ссылку из исходного сообщения, иначе файл не скачается и уйдёт текстом.
+            if (!string.IsNullOrWhiteSpace(team.MessageUrl))
+            {
+                var (chId, msgId) = DiscordLinkParser.ParseMessageUrl(team.MessageUrl);
+                bool needsRefresh = string.IsNullOrWhiteSpace(workUrl)
+                    || workUrl.Contains("discord.com/channels/")
+                    || DiscordMessageService.IsAttachmentUrl(workUrl);
+
+                if (chId.HasValue && msgId.HasValue && needsRefresh)
+                {
+                    try
+                    {
+                        var fresh = await _discord.GetFreshAttachmentUrlAsync(
+                            chId.Value, msgId.Value,
+                            string.IsNullOrWhiteSpace(workUrl) ? null : workUrl);
+
+                        if (!string.IsNullOrWhiteSpace(fresh))
+                            workUrl = fresh;
+                    }
+                    catch { }
+                }
+            }
+
             // Если ссылка — не файл (YouTube и т.п.) — оставляем её в тексте.
             // Если файл — прикрепим отдельно, ссылку в текст не пишем.
             string? fileUrl = null;
 
-            if (!string.IsNullOrWhiteSpace(team.WorkUrl))
+            if (!string.IsNullOrWhiteSpace(workUrl))
             {
-                if (DiscordMessageService.IsAttachmentUrl(team.WorkUrl))
-                    fileUrl = team.WorkUrl;
+                if (DiscordMessageService.IsAttachmentUrl(workUrl))
+                    fileUrl = workUrl;
                 else
-                    sb.AppendLine(team.WorkUrl);
+                    sb.AppendLine(workUrl);
             }
 
             return new WinnerMessage
             {
                 Content = sb.ToString().TrimEnd(),
                 Mentions = mentions,
-                FileUrl = fileUrl
+                FileUrl = fileUrl,
+                SourceMessageUrl = team.MessageUrl
             };
         }
         
@@ -1633,11 +1705,54 @@ namespace AnimatorsWeb.Controllers
 
             return _discord.FindUserIdByDisplayName(name);
         }
+
+        // Актуальная ссылка на работу из участников. Сравниваем по пути без query:
+        // подписанные CDN-ссылки Discord истекают, а путь к файлу не меняется.
+        private static string ResolveLiveWorkUrl(string workUrl, List<ParticipantInfo> participants)
+        {
+            if (string.IsNullOrWhiteSpace(workUrl)) return workUrl ?? "";
+            var key = DiscordMessageService.GetUrlPath(workUrl);
+            if (string.IsNullOrEmpty(key)) return workUrl;
+
+            var live = participants.FirstOrDefault(p =>
+                !string.IsNullOrWhiteSpace(p.WorkUrl) &&
+                DiscordMessageService.GetUrlPath(p.WorkUrl) == key);
+
+            return live != null && !string.IsNullOrWhiteSpace(live.WorkUrl) ? live.WorkUrl : workUrl;
+        }
+
+        // В Winners и Participants для одной работы должна быть одна и та же ссылка.
+        private static string ResolveCanonicalWorkUrl(
+            string workUrl, ulong userId, List<Participant> participants)
+        {
+            if (!string.IsNullOrWhiteSpace(workUrl))
+            {
+                var key = DiscordMessageService.GetUrlPath(workUrl);
+                if (!string.IsNullOrEmpty(key))
+                {
+                    var sameWork = participants.FirstOrDefault(p =>
+                        p.DiscordUserId == userId &&
+                        !string.IsNullOrWhiteSpace(p.WorkUrl) &&
+                        DiscordMessageService.GetUrlPath(p.WorkUrl) == key);
+
+                    if (sameWork != null) return sameWork.WorkUrl;
+                }
+
+                return workUrl;
+            }
+
+            // Ссылки нет — привязываем победу к работе самого участника, если она известна.
+            var own = participants.FirstOrDefault(p =>
+                p.DiscordUserId == userId && !string.IsNullOrWhiteSpace(p.WorkUrl));
+
+            return own != null ? own.WorkUrl : workUrl;
+        }
         private class WinnerMessage
         {
             public string Content { get; set; } = "";
             public List<ulong> Mentions { get; set; } = new();
             public string? FileUrl { get; set; }
+            public string? SourceMessageUrl { get; set; }
         }
 
 
@@ -2143,7 +2258,7 @@ namespace AnimatorsWeb.Controllers
             if (lower.Contains("youtube.com") || lower.Contains("youtu.be")) return "youtube";
             if (lower.Contains(".mp4") || lower.Contains(".webm") || lower.Contains(".mov")) return "video";
             if (System.Text.RegularExpressions.Regex.IsMatch(workUrl,
-                @"\.(gif|png|jpg|jpeg)(\?|$)", System.Text.RegularExpressions.RegexOptions.IgnoreCase))
+                @"\.(gif|png|jpg|jpeg|webp|avif)(\?|$)", System.Text.RegularExpressions.RegexOptions.IgnoreCase))
                 return "image";
             return "link";
         }
@@ -2227,7 +2342,7 @@ namespace AnimatorsWeb.Controllers
 
             // 4. Картинки без обложки — иконка (CDN всё равно протух)
             if (System.Text.RegularExpressions.Regex.IsMatch(workUrl,
-                @"\.(gif|png|jpg|jpeg)(\?|$)", System.Text.RegularExpressions.RegexOptions.IgnoreCase))
+                @"\.(gif|png|jpg|jpeg|webp|avif)(\?|$)", System.Text.RegularExpressions.RegexOptions.IgnoreCase))
             {
                 item.MediaType = "image";
                 item.ThumbnailUrl = "";
@@ -2324,7 +2439,7 @@ namespace AnimatorsWeb.Controllers
                 var lower = fresh.ToLowerInvariant();
                 if (lower.Contains(".mp4") || lower.Contains(".webm") || lower.Contains(".mov"))
                     mediaType = "video";
-                else if (System.Text.RegularExpressions.Regex.IsMatch(fresh, @"\.(gif|png|jpg|jpeg)(\?|$)",
+                else if (System.Text.RegularExpressions.Regex.IsMatch(fresh, @"\.(gif|png|jpg|jpeg|webp|avif)(\?|$)",
                          System.Text.RegularExpressions.RegexOptions.IgnoreCase))
                     mediaType = "image";
             }
@@ -3433,16 +3548,29 @@ namespace AnimatorsWeb.Controllers
                 var primary = team.Participants.FirstOrDefault(p => p.DiscordUserId != 0);
                 if (primary == null) continue;
 
+                // В OptionsJson лежит ссылка на момент создания опроса, а подписанные
+                // CDN-ссылки Discord истекают. Берём актуальную ссылку из участников.
+                var teamKey = DiscordMessageService.GetUrlPath(team.WorkUrl);
+                var liveWorkUrl = !string.IsNullOrEmpty(teamKey)
+                    ? dbParticipants.FirstOrDefault(p =>
+                          !string.IsNullOrWhiteSpace(p.WorkUrl) &&
+                          DiscordMessageService.GetUrlPath(p.WorkUrl) == teamKey)?.WorkUrl
+                      ?? team.WorkUrl
+                    : team.WorkUrl;
+
                 // Найти Participant.Id (для ссылок /Media/StreamAttachment/{id}/{index})
+                var liveKey = DiscordMessageService.GetUrlPath(liveWorkUrl);
                 var participant = dbParticipants.FirstOrDefault(p =>
-                    p.WorkUrl == team.WorkUrl && p.DiscordUserId == primary.DiscordUserId)
-                    ?? dbParticipants.FirstOrDefault(p => p.WorkUrl == team.WorkUrl);
+                        DiscordMessageService.GetUrlPath(p.WorkUrl) == liveKey &&
+                        p.DiscordUserId == primary.DiscordUserId)
+                    ?? dbParticipants.FirstOrDefault(p =>
+                        DiscordMessageService.GetUrlPath(p.WorkUrl) == liveKey);
 
                 if (participant == null) continue;
 
                 var item = new ArtJamWinnerItem
                 {
-                    WorkUrl = team.WorkUrl,
+                    WorkUrl = liveWorkUrl,
                     MessageUrl = team.MessageUrl,
                     Votes = entry.Count,
                     ParticipantId = participant.Id,
@@ -3503,6 +3631,10 @@ namespace AnimatorsWeb.Controllers
             }
 
             // === Сохранение Winners ===
+            var artParticipants = await _db.Participants
+                .Where(p => p.AnimJamNumber == model.AnimJamNumber && p.EventType == EventType.ArtJam)
+                .ToListAsync();
+
             var newWinners = new List<Winner>();
             foreach (var w in model.Winners)
             {
@@ -3513,7 +3645,7 @@ namespace AnimatorsWeb.Controllers
                         AnimJamNumber = model.AnimJamNumber,
                         DiscordUserId = p.DiscordUserId,
                         Nomination = NominationType.Winner,
-                        WorkUrl = w.WorkUrl,
+                        WorkUrl = ResolveCanonicalWorkUrl(w.WorkUrl, p.DiscordUserId, artParticipants),
                         EventType = EventType.ArtJam
                     });
                 }
@@ -3565,12 +3697,20 @@ namespace AnimatorsWeb.Controllers
 
                 // Скачиваем выбранные арты
                 var files = new List<(string FileName, Stream Stream)>();
+                bool downloadFailed = false;
                 foreach (var att in w.Attachments.Where(a => a.Selected))
                 {
                     var stream = await _discord.DownloadFileAsync(att.Url);
                     if (stream != null)
                         files.Add((att.FileName, stream));
+                    else
+                        downloadFailed = true;
                 }
+
+                // Не удалось приложить файл (истёкшая ссылка / слишком большой) —
+                // даём постоянную ссылку на сообщение с работой.
+                if ((downloadFailed || files.Count == 0) && !string.IsNullOrWhiteSpace(w.MessageUrl))
+                    content += "\n" + w.MessageUrl;
 
                 try
                 {
@@ -3635,6 +3775,15 @@ namespace AnimatorsWeb.Controllers
         [HttpPost]
         public async Task<IActionResult> SaveActiveRoleSettings(ActiveRoleSettings settings)
         {
+            // Защита от значений вне диапазона: с нулевым окном расчёт ломается,
+            // а с нулевым требованием роль получают все подряд.
+            settings.MessageDaysRequired = Math.Clamp(settings.MessageDaysRequired, 1, 30);
+            settings.MessageWindowDays = Math.Clamp(settings.MessageWindowDays, 1, 90);
+            settings.VoiceDaysRequired = Math.Clamp(settings.VoiceDaysRequired, 1, 30);
+            settings.VoiceWindowDays = Math.Clamp(settings.VoiceWindowDays, 1, 90);
+            settings.EventRequired = Math.Clamp(settings.EventRequired, 1, 10);
+            settings.EventWindowDays = Math.Clamp(settings.EventWindowDays, 1, 365);
+
             var existing = await _db.ActiveRoleSettings.FirstOrDefaultAsync();
             if (existing == null)
             {
@@ -3679,9 +3828,6 @@ namespace AnimatorsWeb.Controllers
                 Preview = result
             };
 
-            if (!result.Success && result.Error != null)
-                TempData["Error"] = result.Error;
-
             return View("ActiveRole", model);
         }
 
@@ -3696,8 +3842,34 @@ namespace AnimatorsWeb.Controllers
                 return RedirectToAction(nameof(ActiveRole));
             }
 
-            TempData["Result"] =
-                $"Готово. Выдано: {result.WillGrant}, снято: {result.WillRevoke}, без изменений: {result.NoChange}.";
+            var message = $"Готово. Выдано: {result.AppliedGranted}, снято: {result.AppliedRevoked}";
+            if (result.Skipped > 0) message += $", пропущено: {result.Skipped}";
+            if (result.ApplyErrors > 0) message += $", ошибок: {result.ApplyErrors}";
+            message += ".";
+
+            TempData["Result"] = message;
+
+            if (result.Problems.Count > 0)
+            {
+                // TempData по умолчанию хранится в cookie (лимит ~4 КБ),
+                // поэтому показываем только короткую выжимку.
+                const int maxShown = 10;
+                const int maxLength = 90;
+
+                var shown = result.Problems
+                    .Take(maxShown)
+                    .Select(p => p.Length <= maxLength ? p : p[..maxLength] + "…")
+                    .ToList();
+
+                if (result.Problems.Count > maxShown)
+                    shown.Add($"…и ещё {result.Problems.Count - maxShown}");
+
+                TempData["ApplyProblems"] = string.Join("\n", shown);
+            }
+
+            if (!string.IsNullOrEmpty(result.ApplyError))
+                TempData["Error"] = result.ApplyError;
+
             return RedirectToAction(nameof(ActiveRole));
         }
 
